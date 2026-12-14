@@ -5,13 +5,12 @@ services:
     network_mode: host
     container_name: aria2bot
     restart: always
-    # 镜像内默认以 uid/gid 1000 运行；请确保 ./db 归该用户所有：
-    #   sudo chown -R 1000:1000 ./db
+    # 镜像内默认以 uid/gid 1000 运行；请确保 ./db 与下载目录归该用户所有：
+    #   mkdir -p ./db ./downloads && sudo chown -R 1000:1000 ./db ./downloads
     user: "1000:1000"
     volumes:
       - ./db:/app/db
-      - /root/downloads:/root/downloads
-      - /qqqq:/qqqq
+      - ./downloads:/downloads
     build: .
     environment:
       TZ: Asia/Shanghai

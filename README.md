@@ -78,15 +78,16 @@ docker compose logs -f --tail=4000
 
 - 预构建镜像：`ghcr.io/github-xihe/aria2bot:latest`（linux/amd64）
 - 基础镜像：`python:3.13-alpine`（Alpine 3.24），替换已 EOL 的 `python:3.11.3-slim-buster`；镜像约 65MB
-- 依赖升级并锁定：`aiohttp 3.14.5` / `telethon 1.46.0` / `websockets 17.4` / `PyYAML 6.0.4` / `python-socks 3.2.2`（去掉代码中未使用的 `websocket-client`、`async_timeout`）
-- 容器内以非 root 用户 `aria2bot`（uid/gid 1000）运行
+- 依赖升级并锁定：`aiohttp 3.14.5` / `telethon 1.46.0` / `websockets 17.4` / `PyYAML 6.0.4` / `python-socks 3.2.2`（移除未使用的 `websocket-client`、`async_timeout` 及不再维护的 `ffmpy3`）
+- 容器内以非 root 用户 `aria2bot`（uid/gid 1000）运行，支持 `SIGINT` 优雅退出
 - 不内置 ffmpeg（Debian 版会额外拖入 mesa/LLVM 等 400MB+ 依赖）：mp4 上传时若系统无 ffmpeg，自动降级为无缩略图发送；需要缩略图可自行在镜像里加 ffmpeg 或在宿主机挂载静态版
 - 构建采用多阶段 + venv；运行镜像已剔除 pip/setuptools/wheel 与 .pyc，不含编译工具链
 
-非 root 运行要求 `./db` 对该用户可写（Telegram 会话文件会写成 `db/bot.session`）：
+非 root 运行要求 `./db` 与挂载的下载目录对该用户可写（Telegram 会话文件会写成 `db/bot.session`）：
 
 ```bash
-sudo chown -R 1000:1000 ./db
+mkdir -p ./db ./downloads
+sudo chown -R 1000:1000 ./db ./downloads
 ```
 
 如需匹配宿主机其他用户，构建时指定 uid/gid：
@@ -98,15 +99,15 @@ docker build \
   -t your-name/aria2bot:latest .
 ```
 
-### 安全说明（2026-11 加固）
+### 安全与稳定性说明（2026-11 ~ 2026-12 加固）
 
-- **回调鉴权**：所有 inline 按钮回调都会校验 `ADMIN_ID`，非管理员点击只会收到「无权限」，不会暂停/删除任务。
+- **回调与菜单鉴权**：所有命令、inline 按钮回调与控制键盘均校验 `ADMIN_ID`；非管理员发送 `/start` 仅回显自身 ID 以便初始化配置，不会下发控制键盘。
 - **/web 默认不下发密钥**：默认只返回 AriaNg 地址、RPC 地址和脱敏后的密钥提示；需要一键深链时显式设置 `ARIANG_SHARE_SECRET: true`，此时密钥（base64）会留在 Telegram 聊天记录里，请自行评估。
-- **消息转义**：种子名/文件名来自下载源，进入 `parse_mode='html'` 消息前统一做 HTML 转义，避免 `<a href>` 之类标签注入。
-- **清空目录需二次确认 + 路径白名单**：`❌ ❌ 清空已完成/停止` 会先校验下载目录（拒绝 `/`、`/etc`、`/root`、家目录、软链接指向的系统目录等），再要求点按钮确认；`/path` 请只指向专用下载目录。
-- **配置解析**：`config.yml` 使用 `yaml.safe_load`，不再使用 `FullLoader`。
-- **CI 供应链**：GitHub Actions 全部固定到 commit SHA，并启用 Dependabot 跟踪 pip / actions / docker 更新。
-- 单元测试：`python -m unittest discover -s tests -v`（仅标准库，新增 `tests/test_util.py`）。
+- **日志脱敏与消息转义**：RPC 日志不输出 `token:<RPC_SECRET>`；所有进入 `parse_mode='html'` 的文件名、路径与错误信息均做 HTML 转义，防止标签注入。
+- **路径目录树保护与清空二次确认**：`/path` 与 `❌ ❌ 清空已完成/停止` 会拦截 `/`、`/etc/*`、`/var/*`、`/usr/*`、`/app/*`（含 `/app/db`）、家目录及隐藏配置目录，并支持通过 `ALLOWED_DOWNLOAD_DIRS` 配置下载根目录白名单；存在正在下载/等待中的任务时拒绝清空，清空时仅删除目录子项而不破坏 Docker 挂载点本身。
+- **配置与连接健壮性**：`config.yml` 使用 `yaml.safe_load` 并支持同名环境变量覆盖；Aria2 主动 RPC 统一复用 `aiohttp` 连接池，WebSocket 采用指数退避重连与非阻塞事件分发，大文件上传支持并发限流。
+- **CI 供应链与质量门禁**：GitHub Actions 全部固定到 commit SHA，`build` 绑定 `ruff` 静态检查与单元测试前置通过，并启用 Dependabot 跟踪 pip / actions / docker 更新。
+- 单元测试：`python -m unittest discover -s tests -v`（`util.py` 仅依赖标准库，完整套件覆盖 `util`、`configer`、`async_aria2_client` 与 `app`）。
 
 ### 自行安装aria2
 

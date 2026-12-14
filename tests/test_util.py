@@ -1,4 +1,4 @@
-"""util.py 安全辅助函数的单元测试（标准库 unittest，无需额外依赖）。
+"""util.py 辅助函数的单元测试（仅使用标准库 unittest，无需额外第三方依赖）。
 
 运行：python -m unittest discover -s tests -v
 """
@@ -9,12 +9,22 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from util import (  # noqa: E402
+from util import (
     build_aria2_web_reply,
+    byte2_readable,
+    clear_directory_contents,
     escape_html,
+    extract_download_uris,
+    format_task_block,
+    get_file_name,
+    hum_convert,
     is_admin,
     is_safe_clean_path,
+    is_safe_download_dir,
     mask_secret,
+    normalize_rpc_endpoints,
+    progress,
+    split_message_chunks,
     truncate_label,
 )
 
@@ -49,7 +59,7 @@ class TestIsAdmin(unittest.TestCase):
     def test_garbage_input(self):
         self.assertFalse(is_admin(None, 123456))
         self.assertFalse(is_admin('abc', 123456))
-        self.assertFalse(is_admin(123456, '管理员ID'))  # 示例配置里的占位符
+        self.assertFalse(is_admin(123456, '管理员ID'))
 
 
 class TestTruncateLabel(unittest.TestCase):
@@ -76,11 +86,11 @@ class TestMaskSecret(unittest.TestCase):
         self.assertEqual(mask_secret(''), '未配置')
 
 
-class TestIsSafeCleanPath(unittest.TestCase):
+class TestPathSafety(unittest.TestCase):
     def test_allows_real_download_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             ok, reason = is_safe_clean_path(os.path.join(tmp, 'downloads'))
-            self.assertFalse(ok)  # 目录还不存在
+            self.assertFalse(ok)
             self.assertIn('不存在', reason)
 
             target = os.path.join(tmp, 'downloads')
@@ -88,16 +98,45 @@ class TestIsSafeCleanPath(unittest.TestCase):
             ok, reason = is_safe_clean_path(target)
             self.assertTrue(ok, reason)
 
-    def test_rejects_root_and_system_dirs(self):
-        for path in ('/', '', '/etc', '/usr', '/var', '/root', '/app'):
+    def test_rejects_root_system_and_subdirectories(self):
+        for path in (
+            '/', '', 'relative/path', '/etc', '/etc/ssl', '/usr', '/usr/local',
+            '/var', '/var/lib', '/root', '/app', '/app/db',
+        ):
             ok, _ = is_safe_clean_path(path)
-            self.assertFalse(ok, f'{path!r} 不应通过')
+            self.assertFalse(ok, f'{path!r} 不应通过清空检查')
+            ok_dl, _ = is_safe_download_dir(path)
+            self.assertFalse(ok_dl, f'{path!r} 不应允许设为下载目录')
 
-    def test_rejects_home_dir(self):
+    def test_rejects_home_dir_and_dotfiles_under_home(self):
         with tempfile.TemporaryDirectory() as fake_home:
             ok, reason = is_safe_clean_path(fake_home, home=fake_home)
             self.assertFalse(ok)
             self.assertIn('主目录', reason)
+
+            ssh_dir = os.path.join(fake_home, '.ssh')
+            os.makedirs(ssh_dir)
+            ok_ssh, _ = is_safe_clean_path(ssh_dir, home=fake_home)
+            self.assertFalse(ok_ssh)
+
+            dl_dir = os.path.join(fake_home, 'downloads')
+            os.makedirs(dl_dir)
+            ok_dl, reason_dl = is_safe_clean_path(dl_dir, home=fake_home)
+            self.assertTrue(ok_dl, reason_dl)
+
+    def test_allowed_roots_whitelist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            allowed = os.path.join(tmp, 'allowed')
+            outside = os.path.join(tmp, 'outside')
+            os.makedirs(allowed)
+            os.makedirs(outside)
+
+            ok_in, reason_in = is_safe_clean_path(allowed, allowed_roots=[allowed])
+            self.assertTrue(ok_in, reason_in)
+
+            ok_out, reason_out = is_safe_clean_path(outside, allowed_roots=[allowed])
+            self.assertFalse(ok_out)
+            self.assertIn('白名单', reason_out)
 
     def test_rejects_symlink_to_system_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -110,6 +149,78 @@ class TestIsSafeCleanPath(unittest.TestCase):
         ok, _ = is_safe_clean_path('/tmp/bad\x00path')
         self.assertFalse(ok)
 
+    def test_clear_directory_contents_preserves_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file_a = os.path.join(tmp, 'a.txt')
+            sub_dir = os.path.join(tmp, 'nested')
+            os.makedirs(sub_dir)
+            with open(file_a, 'w', encoding='utf-8') as f:
+                f.write('hello')
+            with open(os.path.join(sub_dir, 'b.txt'), 'w', encoding='utf-8') as f:
+                f.write('world')
+
+            removed, errors = clear_directory_contents(tmp)
+            self.assertEqual(removed, 2)
+            self.assertEqual(errors, [])
+            self.assertTrue(os.path.isdir(tmp))
+            self.assertEqual(os.listdir(tmp), [])
+
+
+class TestUnitsAndTaskFormatting(unittest.TestCase):
+    def test_hum_convert_and_byte2_readable(self):
+        self.assertEqual(hum_convert(0), '0.00B')
+        self.assertEqual(hum_convert(-10), '0.00B')
+        self.assertEqual(byte2_readable(1536), '1.50KB')
+        self.assertEqual(byte2_readable(1024 * 1024), '1.00MB')
+        # 超大数值（>= EB）不能返回 None
+        huge = hum_convert(1024 ** 7)
+        self.assertIsInstance(huge, str)
+        self.assertTrue(huge.endswith('EB'))
+
+    def test_progress(self):
+        self.assertEqual(progress(0, 0), '0.00%')
+        self.assertEqual(progress(200, 50), '25.00%')
+
+    def test_get_file_name_edge_cases(self):
+        self.assertEqual(get_file_name({}), '')
+        self.assertEqual(get_file_name({'files': []}), '')
+        self.assertEqual(get_file_name({'files': [{'path': '', 'uris': []}]}), '')
+        self.assertEqual(
+            get_file_name({'bittorrent': {'info': {'name': 'Ubuntu.iso'}}, 'files': []}),
+            'Ubuntu.iso',
+        )
+        self.assertEqual(
+            get_file_name({'bittorrent': {}, 'files': [{'path': '[METADATA]abcd'}]}),
+            '[METADATA]abcd',
+        )
+        self.assertEqual(
+            get_file_name({'files': [{'path': '', 'uris': [{'uri': 'https://example.com/dl/pkg.tar.gz'}]}]}),
+            'pkg.tar.gz',
+        )
+
+    def test_extract_download_uris(self):
+        hex_magnet = 'magnet:?xt=urn:btih:' + 'a' * 40 + '&dn=test'
+        b32_magnet = 'magnet:?xt=urn:btih:' + 'A' * 32 + '&dn=b32'
+        text = f'\n  https://example.com/a.zip \n无关备注文字\n{hex_magnet}\n前缀 {b32_magnet}\n'
+        uris = extract_download_uris(text)
+        self.assertEqual(uris, ['https://example.com/a.zip', hex_magnet, b32_magnet])
+
+    def test_format_and_chunk_messages(self):
+        task = {
+            'files': [{'path': '/downloads/<evil>.mkv'}],
+            'completedLength': '512',
+            'totalLength': '1024',
+            'downloadSpeed': '2048',
+        }
+        block = format_task_block(task, bold_title=True)
+        self.assertIn('<b>&lt;evil&gt;.mkv</b>', block)
+        self.assertIn('50.00%', block)
+        self.assertIn('2.00KB/s', block)
+
+        chunks = split_message_chunks(['a' * 2000, 'b' * 2000, 'c' * 500], max_len=3800)
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(all(len(c) <= 3800 for c in chunks))
+
 
 class TestBuildAria2WebReply(unittest.TestCase):
     RPC_URL = '127.0.0.1:6808/jsonrpc'
@@ -121,7 +232,7 @@ class TestBuildAria2WebReply(unittest.TestCase):
             self.RPC_URL, self.ARIANG_BASE, self.SECRET, share_secret=False)
         self.assertFalse(contains_secret)
         self.assertNotIn(self.SECRET, message)
-        self.assertNotIn('bXktc3VwZXItcnBjLXNlY3JldA', message)  # base64(secret)
+        self.assertNotIn('bXktc3VwZXItcnBjLXNlY3JldA', message)
         self.assertIn('已隐藏', message)
 
     def test_default_reply_still_has_endpoint(self):
@@ -142,6 +253,15 @@ class TestBuildAria2WebReply(unittest.TestCase):
         message, _ = build_aria2_web_reply('127.0.0.1/jsonrpc', 'http://h:6880', 'x')
         self.assertIn('ws://h:6808/jsonrpc', message)
 
+    def test_normalize_rpc_endpoints_tls_and_plain(self):
+        self.assertEqual(
+            normalize_rpc_endpoints('127.0.0.1:6800/jsonrpc'),
+            ('http://127.0.0.1:6800/jsonrpc', 'ws://127.0.0.1:6800/jsonrpc'),
+        )
+        self.assertEqual(
+            normalize_rpc_endpoints('https://aria2.example.com/jsonrpc'),
+            ('https://aria2.example.com/jsonrpc', 'wss://aria2.example.com/jsonrpc'),
+        )
 
 
 if __name__ == '__main__':

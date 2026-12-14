@@ -51,4 +51,6 @@ RUN mkdir -p /app/db && chown -R aria2bot:aria2bot /app
 
 USER aria2bot
 
+STOPSIGNAL SIGINT
+
 CMD ["python", "-u", "app.py"]

@@ -1,6 +1,12 @@
 .git
 .gitignore
 .github
+.dockerignore
+Dockerfile
+docker-compose.yml
+README.md
+LICENSE
+tests
 __pycache__
 *.py[cod]
 *.egg-info
@@ -11,4 +17,5 @@ img.png
 # 不要把真实配置/会话文件打进镜像
 db/config.yml
 db/*.session
+db/*.session-journal
 db/bot.session
